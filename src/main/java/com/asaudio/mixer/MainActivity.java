@@ -6,6 +6,7 @@ import android.app.AlertDialog;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -33,6 +34,9 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
+import android.provider.OpenableColumns;
+import android.database.Cursor;
+import android.text.TextUtils;
 import android.widget.FrameLayout;
 import android.widget.Button;
 import android.widget.HorizontalScrollView;
@@ -40,6 +44,10 @@ import android.widget.LinearLayout;
 import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 import java.io.BufferedOutputStream;
 import java.io.FileOutputStream;
@@ -92,6 +100,8 @@ public class MainActivity extends Activity {
         volatile boolean comp, lim;
         float compEnv, limEnv;               // hanya dipakai thread mixer
         volatile boolean loop, fadedOut;
+        Button muteButton, soloButton, compButton, limButton, loadButton;
+        SeekBar panBar;
         volatile float fade = 1f, fadeTarget = 1f;
         final int[] eqDb = new int[3];       // bass, mid, treble
         volatile Biquad[] eq;                // null = datar
@@ -112,6 +122,9 @@ public class MainActivity extends Activity {
             new java.util.concurrent.CopyOnWriteArrayList<>();
     final Button[] padButtons = new Button[8];
     TextView[] liveLabels;
+    final Uri[] padUri = new Uri[8];
+    Button musicRecButton;
+    SharedPreferences prefs;
 
     static class Voice {
         final short[] data;                  // stereo
@@ -129,10 +142,18 @@ public class MainActivity extends Activity {
         for (int i = 0; i < CHANNELS; i++) ch[i] = new Channel();
         for (int n = 0; n < FX_NAMES.length; n++) padData[n] = makeEffect(n);
         buildUi();
+        prefs = getSharedPreferences("mixer", MODE_PRIVATE);
+        restore();
         showSplash();
         mixThread = new Thread(this::mixLoop, "mixer");
         mixThread.start();
         ui.post(refresh);
+    }
+
+    @Override
+    protected void onPause() {
+        save();
+        super.onPause();
     }
 
     @Override
@@ -243,6 +264,12 @@ public class MainActivity extends Activity {
             paint(musicRec, recordMusic, Color.rgb(0, 120, 90));
         });
         master.addView(musicRec, row(28));
+        musicRecButton = musicRec;
+
+        Button scene = button("SCENE");
+        paint(scene, true, 0xFF2979FF);
+        scene.setOnClickListener(v -> showScenes());
+        master.addView(scene, row(30));
 
         Button live = button("LIVE");
         paint(live, true, 0xFFD500F9);
@@ -297,6 +324,9 @@ public class MainActivity extends Activity {
             s.addView(pair(micButton, mon), row(28));
         } else {
             Button load = button("LAGU");
+            load.setSingleLine(true);
+            load.setEllipsize(TextUtils.TruncateAt.END);
+            c.loadButton = load;
             load.setOnClickListener(v -> {
                 Intent in = new Intent(Intent.ACTION_OPEN_DOCUMENT);
                 in.addCategory(Intent.CATEGORY_OPENABLE);
@@ -319,6 +349,7 @@ public class MainActivity extends Activity {
         s.addView(panText, new LinearLayout.LayoutParams(-1, -2));
 
         SeekBar pan = new SeekBar(this);
+        c.panBar = pan;
         pan.setMax(100);
         pan.setProgress(50);
         pan.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
@@ -334,6 +365,8 @@ public class MainActivity extends Activity {
 
         Button mute = button("MUTE");
         Button solo = button("SOLO");
+        c.muteButton = mute;
+        c.soloButton = solo;
         mute.setOnClickListener(v -> {
             c.mute = !c.mute;
             paint(mute, c.mute, 0xFFFF1744);
@@ -346,6 +379,8 @@ public class MainActivity extends Activity {
 
         Button comp = button("COMP");
         Button lim = button("LIM");
+        c.compButton = comp;
+        c.limButton = lim;
         comp.setOnClickListener(v -> {
             c.comp = !c.comp;
             paint(comp, c.comp, 0xFF00E5FF);
@@ -557,12 +592,16 @@ public class MainActivity extends Activity {
         if (result != RESULT_OK || data == null) return;
         if (request >= REQ_PAD && request < REQ_PAD + 8) {
             toast("Memuat efek...");
+            keepAccess(data.getData());
             new PadLoader(request - REQ_PAD, data.getData()).start();
             return;
         }
         if (request < 1 || request >= CHANNELS) return;
         stopPlayer(ch[request]);
         ch[request].uri = data.getData();
+        keepAccess(data.getData());
+        showSongName(ch[request]);
+        save();
         toast("Lagu masuk ke CH" + (request + 1));
     }
 
@@ -706,12 +745,177 @@ public class MainActivity extends Activity {
         }
     }
 
+    // ---------------- Simpan setelan dan scene ----------------
+
+    // izin baca file tetap berlaku setelah aplikasi ditutup
+    void keepAccess(Uri uri) {
+        try {
+            getContentResolver().takePersistableUriPermission(uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        } catch (SecurityException ignored) { }
+    }
+
+    String fileName(Uri uri) {
+        try (Cursor cursor = getContentResolver().query(uri,
+                new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) return cursor.getString(0);
+        } catch (Exception ignored) { }
+        return null;                         // file hilang atau izin dicabut
+    }
+
+    void showSongName(Channel c) {
+        String name = c.uri == null ? null : fileName(c.uri);
+        c.loadButton.setText(name == null ? "LAGU" : name);
+    }
+
+    // posisi fader, pan, tombol, dan EQ semua channel
+    String mixState() throws JSONException {
+        JSONArray list = new JSONArray();
+        for (Channel c : ch) {
+            list.put(new JSONObject()
+                    .put("pos", c.fader.position)
+                    .put("pan", c.panBar.getProgress())
+                    .put("mute", c.mute)
+                    .put("solo", c.solo)
+                    .put("comp", c.comp)
+                    .put("lim", c.lim)
+                    .put("loop", c.loop)
+                    .put("bass", c.eqDb[0])
+                    .put("mid", c.eqDb[1])
+                    .put("treble", c.eqDb[2]));
+        }
+        return new JSONObject().put("master", masterFader.position).put("ch", list).toString();
+    }
+
+    void applyMix(String text) throws JSONException {
+        JSONObject all = new JSONObject(text);
+        masterFader.setPosition((float) all.getDouble("master"));
+        JSONArray list = all.getJSONArray("ch");
+        for (int i = 0; i < CHANNELS && i < list.length(); i++) {
+            Channel c = ch[i];
+            JSONObject o = list.getJSONObject(i);
+            c.fader.setPosition((float) o.getDouble("pos"));
+            c.panBar.setProgress(o.getInt("pan"));
+            c.mute = o.getBoolean("mute");
+            c.solo = o.getBoolean("solo");
+            c.comp = o.getBoolean("comp");
+            c.lim = o.getBoolean("lim");
+            c.loop = o.getBoolean("loop");
+            c.eqDb[0] = o.getInt("bass");
+            c.eqDb[1] = o.getInt("mid");
+            c.eqDb[2] = o.getInt("treble");
+            updateEq(c);
+            paint(c.muteButton, c.mute, 0xFFFF1744);
+            paint(c.soloButton, c.solo, 0xFFFFD600);
+            paint(c.compButton, c.comp, 0xFF00E5FF);
+            paint(c.limButton, c.lim, 0xFFFF6D00);
+        }
+    }
+
+    void save() {
+        SharedPreferences.Editor e = prefs.edit();
+        try {
+            e.putString("mix", mixState());
+        } catch (JSONException ex) {
+            toast("Setelan gagal disimpan");
+        }
+        e.putBoolean("recordMusic", recordMusic);
+        for (int i = 1; i < CHANNELS; i++) {
+            e.putString("song" + i, ch[i].uri == null ? null : ch[i].uri.toString());
+        }
+        for (int n = FX_NAMES.length; n < 8; n++) {
+            if (padUri[n] != null) e.putString("pad" + n, padUri[n].toString());
+        }
+        e.apply();
+    }
+
+    // MIC dan MON sengaja tidak dipulihkan, selalu mati saat dibuka
+    void restore() {
+        try {
+            String mix = prefs.getString("mix", null);
+            if (mix != null) applyMix(mix);
+        } catch (JSONException ex) {
+            toast("Setelan lama tidak bisa dibaca");
+        }
+        recordMusic = prefs.getBoolean("recordMusic", true);
+        paint(musicRecButton, recordMusic, Color.rgb(0, 120, 90));
+        for (int i = 1; i < CHANNELS; i++) {
+            String song = prefs.getString("song" + i, null);
+            if (song == null) continue;
+            Uri uri = Uri.parse(song);
+            if (fileName(uri) == null) continue;
+            ch[i].uri = uri;
+            showSongName(ch[i]);
+        }
+        for (int n = FX_NAMES.length; n < 8; n++) {
+            String pad = prefs.getString("pad" + n, null);
+            if (pad == null) continue;
+            Uri uri = Uri.parse(pad);
+            if (fileName(uri) == null) continue;
+            padUri[n] = uri;
+            PadLoader loader = new PadLoader(n, uri);
+            loader.quiet = true;
+            loader.start();
+        }
+    }
+
+    void showScenes() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(8), dp(16), dp(8));
+        android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+        scroll.addView(box);
+        AlertDialog dialog = new AlertDialog.Builder(this,
+                android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle("SCENE")
+                .setView(scroll)
+                .setPositiveButton("TUTUP", null)
+                .create();
+        for (int n = 1; n <= 4; n++) {
+            final int number = n;
+            String key = "scene" + n;
+            Button load = button("PANGGIL SCENE " + n);
+            paint(load, prefs.contains(key), 0xFF00E676);
+            load.setOnClickListener(v -> {
+                String data = prefs.getString(key, null);
+                if (data == null) {
+                    toast("Scene " + number + " masih kosong");
+                    return;
+                }
+                try {
+                    applyMix(data);
+                    dialog.dismiss();
+                } catch (JSONException ex) {
+                    toast("Scene rusak, simpan ulang");
+                }
+            });
+            Button store = button("SIMPAN");
+            store.setOnClickListener(v -> {
+                try {
+                    prefs.edit().putString(key, mixState()).apply();
+                    paint(load, true, 0xFF00E676);
+                    toast("Tersimpan di Scene " + number);
+                } catch (JSONException ex) {
+                    toast("Gagal menyimpan scene");
+                }
+            });
+            LinearLayout line = new LinearLayout(this);
+            LinearLayout.LayoutParams wide = new LinearLayout.LayoutParams(0, -1, 2);
+            wide.setMargins(0, 0, dp(6), 0);
+            line.addView(load, wide);
+            line.addView(store, new LinearLayout.LayoutParams(0, -1, 1));
+            box.addView(line, row(40));
+        }
+        dialog.show();
+    }
+
     // ---------------- Mode LIVE ----------------
 
     // memuat file efek ke memori, maksimal 10 detik
     class PadLoader extends Player {
         final int pad;
         final java.util.ArrayList<short[]> parts = new java.util.ArrayList<>();
+        boolean quiet;
 
         PadLoader(int pad, Uri uri) {
             super(null, uri);
@@ -734,8 +938,10 @@ public class MainActivity extends Activity {
             }
             ui.post(() -> {
                 padData[pad] = all;
+                padUri[pad] = uri;
+                save();
                 if (padButtons[pad] != null) padButtons[pad].setText("FX " + (pad + 1));
-                toast("Efek masuk ke FX " + (pad + 1));
+                if (!quiet) toast("Efek masuk ke FX " + (pad + 1));
             });
         }
     }
@@ -1328,6 +1534,13 @@ public class MainActivity extends Activity {
         void setLevels(float l, float r) {
             left = Math.min(1f, l);
             right = Math.min(1f, r);
+            invalidate();
+        }
+
+        void setPosition(float value) {
+            position = Math.max(0f, Math.min(1f, value));
+            float scaled = position / 0.75f;
+            if (listener != null) listener.onGain(scaled * scaled);
             invalidate();
         }
 
