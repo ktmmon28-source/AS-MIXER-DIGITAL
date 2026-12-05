@@ -91,6 +91,8 @@ public class MainActivity extends Activity {
         HistoryView history;
         volatile boolean comp, lim;
         float compEnv, limEnv;               // hanya dipakai thread mixer
+        volatile boolean loop, fadedOut;
+        volatile float fade = 1f, fadeTarget = 1f;
         final int[] eqDb = new int[3];       // bass, mid, treble
         volatile Biquad[] eq;                // null = datar
         final float[][] eqState = new float[3][4];
@@ -102,11 +104,30 @@ public class MainActivity extends Activity {
     };
     static final int MASTER_COLOR = 0xFFECEFF1;
 
+    static final int REQ_PAD = 200;
+    static final float FADE_STEP = FRAMES / (3f * RATE);     // fade 3 detik
+    static final String[] FX_NAMES = {"TEPUK", "DRUM", "DING", "TEROMPET"};
+    final short[][] padData = new short[8][];
+    final java.util.concurrent.CopyOnWriteArrayList<Voice> voices =
+            new java.util.concurrent.CopyOnWriteArrayList<>();
+    final Button[] padButtons = new Button[8];
+    TextView[] liveLabels;
+
+    static class Voice {
+        final short[] data;                  // stereo
+        int pos;
+
+        Voice(short[] data) {
+            this.data = data;
+        }
+    }
+
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         for (int i = 0; i < CHANNELS; i++) ch[i] = new Channel();
+        for (int n = 0; n < FX_NAMES.length; n++) padData[n] = makeEffect(n);
         buildUi();
         showSplash();
         mixThread = new Thread(this::mixLoop, "mixer");
@@ -222,6 +243,11 @@ public class MainActivity extends Activity {
             paint(musicRec, recordMusic, Color.rgb(0, 120, 90));
         });
         master.addView(musicRec, row(28));
+
+        Button live = button("LIVE");
+        paint(live, true, 0xFFD500F9);
+        live.setOnClickListener(v -> showLive());
+        master.addView(live, row(30));
 
         clipView = new TextView(this);
         clipView.setText("CLIP");
@@ -505,6 +531,13 @@ public class MainActivity extends Activity {
                     paint(c.playButton, c.playing, Color.rgb(0, 130, 60));
                 }
             }
+            for (int i = 1; i < CHANNELS; i++) {
+                Channel c = ch[i];
+                if (c.fadedOut) stopPlayer(c);
+                if (liveLabels != null) {
+                    liveLabels[i].setText("CH" + (i + 1) + (c.playing ? "  \u25B6" : "  -"));
+                }
+            }
             masterFader.setLevels(peakL, peakR);
             peakL *= 0.7f;
             peakR *= 0.7f;
@@ -521,7 +554,13 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (result != RESULT_OK || data == null || request < 1 || request >= CHANNELS) return;
+        if (result != RESULT_OK || data == null) return;
+        if (request >= REQ_PAD && request < REQ_PAD + 8) {
+            toast("Memuat efek...");
+            new PadLoader(request - REQ_PAD, data.getData()).start();
+            return;
+        }
+        if (request < 1 || request >= CHANNELS) return;
         stopPlayer(ch[request]);
         ch[request].uri = data.getData();
         toast("Lagu masuk ke CH" + (request + 1));
@@ -548,6 +587,9 @@ public class MainActivity extends Activity {
         }
         c.playing = false;
         c.queue.clear();
+        c.fadedOut = false;
+        c.fadeTarget = 1f;
+        c.fade = 1f;
     }
 
     class Player extends Thread {
@@ -615,7 +657,12 @@ public class MainActivity extends Activity {
                         ShortBuffer pcm = buffer.order(ByteOrder.nativeOrder()).asShortBuffer();
                         push(pcm, rate, count);
                         codec.releaseOutputBuffer(out, false);
-                        if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break;
+                        if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            if (c == null || !c.loop) break;
+                            ex.seekTo(0, MediaExtractor.SEEK_TO_CLOSEST_SYNC);
+                            codec.flush();
+                            inputEnd = false;
+                        }
                     }
                 }
                 if (alive && filled > 0) send();
@@ -657,6 +704,214 @@ public class MainActivity extends Activity {
             block = new short[FRAMES * 2];
             filled = 0;
         }
+    }
+
+    // ---------------- Mode LIVE ----------------
+
+    // memuat file efek ke memori, maksimal 10 detik
+    class PadLoader extends Player {
+        final int pad;
+        final java.util.ArrayList<short[]> parts = new java.util.ArrayList<>();
+
+        PadLoader(int pad, Uri uri) {
+            super(null, uri);
+            this.pad = pad;
+        }
+
+        @Override void send() {
+            parts.add(block);
+            block = new short[FRAMES * 2];
+            filled = 0;
+            if (parts.size() >= 1000) alive = false;
+        }
+
+        @Override public void run() {
+            super.run();
+            if (parts.isEmpty()) return;
+            short[] all = new short[parts.size() * FRAMES * 2];
+            for (int i = 0; i < parts.size(); i++) {
+                System.arraycopy(parts.get(i), 0, all, i * FRAMES * 2, FRAMES * 2);
+            }
+            ui.post(() -> {
+                padData[pad] = all;
+                if (padButtons[pad] != null) padButtons[pad].setText("FX " + (pad + 1));
+                toast("Efek masuk ke FX " + (pad + 1));
+            });
+        }
+    }
+
+    void pickPad(int pad) {
+        Intent in = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        in.addCategory(Intent.CATEGORY_OPENABLE);
+        in.setType("audio/*");
+        startActivityForResult(in, REQ_PAD + pad);
+    }
+
+    void playPad(int pad) {
+        if (padData[pad] == null) {
+            pickPad(pad);
+            return;
+        }
+        if (voices.size() >= 8) voices.remove(0);
+        voices.add(new Voice(padData[pad]));
+    }
+
+    void fadeIn(Channel c) {
+        if (!c.playing) {
+            if (c.uri == null) {
+                toast("Pilih lagu dulu");
+                return;
+            }
+            startPlayer(c);
+            c.fade = 0f;
+        }
+        c.fadedOut = false;
+        c.fadeTarget = 1f;
+    }
+
+    void fadeOut(Channel c) {
+        if (c.playing) c.fadeTarget = 0f;
+    }
+
+    void showLive() {
+        android.app.Dialog dialog = new android.app.Dialog(this,
+                android.R.style.Theme_Material_NoActionBar_Fullscreen);
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setBackgroundColor(0xFF0A0C0F);
+        page.setPadding(dp(8), dp(8), dp(8), dp(8));
+
+        Button close = button("KEMBALI KE MIXER");
+        close.setOnClickListener(v -> dialog.dismiss());
+        Button stopFx = button("STOP FX");
+        paint(stopFx, true, 0xFFFF1744);
+        stopFx.setOnClickListener(v -> voices.clear());
+        page.addView(pair(close, stopFx), row(40));
+
+        LinearLayout line = null;
+        for (int n = 0; n < 8; n++) {
+            final int pad = n;
+            if (n % 4 == 0) {
+                line = new LinearLayout(this);
+                page.addView(line, row(70));
+            }
+            Button b = button(n < FX_NAMES.length ? FX_NAMES[n]
+                    : padData[n] == null ? "+ FX " + (n + 1) : "FX " + (n + 1));
+            b.setTextSize(13);
+            paint(b, true, COLORS[n]);
+            b.setOnClickListener(v -> playPad(pad));
+            if (n >= FX_NAMES.length) {
+                b.setOnLongClickListener(v -> {
+                    pickPad(pad);
+                    return true;
+                });
+            }
+            padButtons[n] = b;
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -1, 1);
+            lp.setMargins(dp(3), 0, dp(3), 0);
+            line.addView(b, lp);
+        }
+
+        TextView hint = new TextView(this);
+        hint.setText("Efek lewat fader CH8. Tekan lama FX 5-8 untuk ganti file.");
+        hint.setTextColor(0xFF9AA4B2);
+        hint.setTextSize(11);
+        page.addView(hint, new LinearLayout.LayoutParams(-1, -2));
+
+        TextView[] labels = new TextView[CHANNELS];
+        for (int i = 1; i < CHANNELS; i++) {
+            Channel c = ch[i];
+            LinearLayout r = new LinearLayout(this);
+            TextView label = new TextView(this);
+            label.setTextColor(COLORS[i]);
+            label.setTypeface(Typeface.DEFAULT_BOLD);
+            label.setGravity(Gravity.CENTER_VERTICAL);
+            labels[i] = label;
+            r.addView(label, new LinearLayout.LayoutParams(dp(70), -1));
+            Button in = button("FADE IN");
+            in.setOnClickListener(v -> fadeIn(c));
+            Button out = button("FADE OUT");
+            out.setOnClickListener(v -> fadeOut(c));
+            Button loop = button("LOOP");
+            paint(loop, c.loop, 0xFF00E676);
+            loop.setOnClickListener(v -> {
+                c.loop = !c.loop;
+                paint(loop, c.loop, 0xFF00E676);
+            });
+            for (Button b : new Button[]{in, out, loop}) {
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -1, 1);
+                lp.setMargins(dp(3), 0, dp(3), 0);
+                r.addView(b, lp);
+            }
+            page.addView(r, row(36));
+        }
+
+        android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+        scroll.setBackgroundColor(0xFF0A0C0F);
+        scroll.addView(page);
+        dialog.setContentView(scroll);
+        dialog.setOnDismissListener(d -> {
+            liveLabels = null;
+            java.util.Arrays.fill(padButtons, null);
+        });
+        liveLabels = labels;
+        dialog.show();
+    }
+
+    // efek bawaan dibuat dengan rumus, tidak perlu file
+    static short[] makeEffect(int type) {
+        java.util.Random random = new java.util.Random(type + 1);
+        double seconds = type == 0 ? 3.0 : type == 1 ? 2.5 : type == 2 ? 1.5 : 1.6;
+        float[] m = new float[(int) (seconds * RATE)];
+        if (type == 0) {                       // tepuk tangan
+            for (int k = 0; k < 600; k++) {
+                int at = random.nextInt(m.length - 1000);
+                float amp = 0.25f + random.nextFloat() * 0.25f;
+                float last = 0;
+                for (int i = 0; i < 1000; i++) {
+                    float noise = random.nextFloat() * 2 - 1;
+                    m[at + i] += (noise - last * 0.6f) * amp * (float) Math.exp(-i / 180.0);
+                    last = noise;
+                }
+            }
+        } else if (type == 1) {                // drum roll lalu simbal
+            int end = (int) (1.4 * RATE);
+            for (int at = 0, gap = 4200; at < end; at += gap, gap = Math.max(1800, gap - 150)) {
+                float amp = 0.25f + 0.5f * at / end;
+                for (int i = 0; i < 3000; i++) {
+                    m[at + i] += (random.nextFloat() * 2 - 1) * amp * (float) Math.exp(-i / 600.0);
+                }
+            }
+            float last = 0;
+            for (int i = end; i < m.length; i++) {
+                float noise = random.nextFloat() * 2 - 1;
+                m[i] += (noise - last) * 0.5f * (float) Math.exp(-(i - end) / (0.3 * RATE));
+                last = noise;
+            }
+        } else if (type == 2) {                // ding
+            for (int i = 0; i < m.length; i++) {
+                double t = (double) i / RATE;
+                m[i] = (float) ((0.4 * Math.sin(2 * Math.PI * 1320 * t)
+                        + 0.2 * Math.sin(2 * Math.PI * 2640 * t)) * Math.exp(-t * 3.5));
+            }
+        } else {                               // terompet, tiga tiupan
+            for (int i = 0; i < m.length; i++) {
+                double t = (double) i / RATE;
+                boolean on = t < 0.22 || (t > 0.3 && t < 0.52) || t > 0.6;
+                if (!on) continue;
+                double v = 0;
+                for (double f : new double[]{415, 523}) {
+                    for (int h = 1; h <= 6; h++) v += Math.sin(2 * Math.PI * f * h * t) / h;
+                }
+                double fadeEnd = Math.min(1, (seconds - t) / 0.1);
+                m[i] = (float) (v * 0.18 * fadeEnd);
+            }
+        }
+        short[] stereo = new short[m.length * 2];
+        for (int i = 0; i < m.length; i++) {
+            stereo[i * 2] = stereo[i * 2 + 1] = limit(m[i] * 26000f);
+        }
+        return stereo;
     }
 
     // ---------------- Mic ----------------
@@ -768,10 +1023,17 @@ public class MainActivity extends Activity {
             for (int i = 0; i < CHANNELS; i++) {
                 Channel c = ch[i];
                 short[] block = c.queue.poll();
+                if (c.fade < c.fadeTarget) {
+                    c.fade = Math.min(c.fadeTarget, c.fade + FADE_STEP);
+                } else if (c.fade > c.fadeTarget) {
+                    c.fade = Math.max(c.fadeTarget, c.fade - FADE_STEP);
+                    if (c.fade <= 0f) c.fadedOut = true;
+                }
+                boolean fx = i == CHANNELS - 1 && !voices.isEmpty();
                 if (block == null) {
                     Player p = c.player;
                     if (p != null && p.done) c.playing = false;
-                    continue;
+                    if (!fx) continue;
                 }
                 boolean audible = !c.mute && (!anySolo || c.solo);
                 float g = audible ? c.gain : 0f;
@@ -780,7 +1042,16 @@ public class MainActivity extends Activity {
                 float gr = g * (pan < 0 ? 1 + pan : 1);
                 boolean toOut = i != 0 || micMonitor;
                 boolean toRec = i == 0 || recordMusic;
-                for (int s = 0; s < FRAMES * 2; s++) work[s] = block[s];
+                float fade = c.fade;
+                for (int s = 0; s < FRAMES * 2; s++) work[s] = block == null ? 0 : block[s] * fade;
+                if (fx) {
+                    for (Voice v : voices) {
+                        int n = Math.min(FRAMES * 2, v.data.length - v.pos);
+                        for (int s = 0; s < n; s++) work[s] += v.data[v.pos + s];
+                        v.pos += n;
+                        if (v.pos >= v.data.length) voices.remove(v);
+                    }
+                }
                 Biquad[] eq = c.eq;
                 if (eq != null) {
                     for (int b = 0; b < eq.length; b++) eq[b].process(work, c.eqState[b]);
