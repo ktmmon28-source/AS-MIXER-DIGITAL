@@ -100,6 +100,7 @@ public class MainActivity extends Activity {
         volatile boolean comp, lim;
         float compEnv, limEnv;               // hanya dipakai thread mixer
         volatile boolean loop, fadedOut;
+        volatile int reverb, echo;           // kiriman efek 0..100
         Button muteButton, soloButton, compButton, limButton, loadButton;
         SeekBar panBar;
         volatile float fade = 1f, fadeTarget = 1f;
@@ -125,6 +126,8 @@ public class MainActivity extends Activity {
     final Uri[] padUri = new Uri[8];
     Button musicRecButton;
     SharedPreferences prefs;
+    volatile int reverbSize = 60;            // 0..100
+    volatile int echoMs = 300;               // 80..800
 
     static class Voice {
         final short[] data;                  // stereo
@@ -426,11 +429,29 @@ public class MainActivity extends Activity {
             box.addView(label);
             box.addView(bar, row(30));
         }
+        SeekBar reverb = slider(box, 100, c.reverb, v -> {
+            c.reverb = v;
+            c.eqView.invalidate();
+            return "REVERB CH" + (index + 1) + "  :  " + v + "%";
+        });
+        SeekBar echo = slider(box, 100, c.echo, v -> {
+            c.echo = v;
+            c.eqView.invalidate();
+            return "ECHO CH" + (index + 1) + "  :  " + v + "%";
+        });
+        slider(box, 100, reverbSize, v -> {
+            reverbSize = v;
+            return "Ukuran ruang (semua channel)  :  " + v + "%";
+        });
+        slider(box, 72, (echoMs - 80) / 10, v -> {
+            echoMs = 80 + v * 10;
+            return "Jarak echo (semua channel)  :  " + echoMs + " ms";
+        });
         android.widget.ScrollView scroll = new android.widget.ScrollView(this);
         scroll.addView(box);
         AlertDialog dialog = new AlertDialog.Builder(this,
                 android.R.style.Theme_Material_Dialog_Alert)
-                .setTitle("EQ CH" + (index + 1))
+                .setTitle("EQ + EFEK CH" + (index + 1))
                 .setView(scroll)
                 .setPositiveButton("OK", null)
                 .setNeutralButton("RESET", null)
@@ -438,7 +459,31 @@ public class MainActivity extends Activity {
         // RESET tidak menutup jendela
         dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
             for (SeekBar bar : bars) bar.setProgress(12);
+            reverb.setProgress(0);
+            echo.setProgress(0);
         });
+    }
+
+    interface Slide {
+        String change(int value);            // mengembalikan teks label
+    }
+
+    SeekBar slider(LinearLayout box, int max, int value, Slide slide) {
+        TextView label = new TextView(this);
+        SeekBar bar = new SeekBar(this);
+        bar.setMax(max);
+        bar.setProgress(value);
+        label.setText(slide.change(value));
+        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar sb, int v, boolean user) {
+                label.setText(slide.change(v));
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) { }
+            @Override public void onStopTrackingTouch(SeekBar sb) { }
+        });
+        box.addView(label);
+        box.addView(bar, row(30));
+        return bar;
     }
 
     static String signed(int db) {
@@ -780,16 +825,22 @@ public class MainActivity extends Activity {
                     .put("comp", c.comp)
                     .put("lim", c.lim)
                     .put("loop", c.loop)
+                    .put("reverb", c.reverb)
+                    .put("echo", c.echo)
                     .put("bass", c.eqDb[0])
                     .put("mid", c.eqDb[1])
                     .put("treble", c.eqDb[2]));
         }
-        return new JSONObject().put("master", masterFader.position).put("ch", list).toString();
+        return new JSONObject().put("master", masterFader.position)
+                .put("reverbSize", reverbSize).put("echoMs", echoMs)
+                .put("ch", list).toString();
     }
 
     void applyMix(String text) throws JSONException {
         JSONObject all = new JSONObject(text);
         masterFader.setPosition((float) all.getDouble("master"));
+        reverbSize = all.optInt("reverbSize", 60);
+        echoMs = all.optInt("echoMs", 300);
         JSONArray list = all.getJSONArray("ch");
         for (int i = 0; i < CHANNELS && i < list.length(); i++) {
             Channel c = ch[i];
@@ -801,6 +852,8 @@ public class MainActivity extends Activity {
             c.comp = o.getBoolean("comp");
             c.lim = o.getBoolean("lim");
             c.loop = o.getBoolean("loop");
+            c.reverb = o.optInt("reverb", 0);
+            c.echo = o.optInt("echo", 0);
             c.eqDb[0] = o.getInt("bass");
             c.eqDb[1] = o.getInt("mid");
             c.eqDb[2] = o.getInt("treble");
@@ -1215,6 +1268,8 @@ public class MainActivity extends Activity {
         out.play();
 
         float[] work = new float[FRAMES * 2];
+        Space outSpace = new Space();        // efek untuk keluaran speaker
+        Space recSpace = new Space();        // efek untuk rekaman
         float[] monitor = new float[FRAMES * 2];
         float[] record = new float[FRAMES * 2];
         short[] outPcm = new short[FRAMES * 2];
@@ -1223,6 +1278,8 @@ public class MainActivity extends Activity {
         while (running) {
             java.util.Arrays.fill(monitor, 0f);
             java.util.Arrays.fill(record, 0f);
+            outSpace.clearInput();
+            recSpace.clearInput();
             boolean anySolo = false;
             for (Channel c : ch) anySolo |= c.solo;
 
@@ -1264,16 +1321,28 @@ public class MainActivity extends Activity {
                 }
                 if (c.comp) c.compEnv = compress(work, c.compEnv);
                 if (c.lim) c.limEnv = limiter(work, c.limEnv);
+                float rv = c.reverb / 100f, ec = c.echo / 100f;
                 float peak = 0;
                 for (int s = 0; s < FRAMES * 2; s += 2) {
                     float l = work[s] * gl;
                     float r = work[s + 1] * gr;
-                    if (toOut) { monitor[s] += l; monitor[s + 1] += r; }
-                    if (toRec) { record[s] += l; record[s + 1] += r; }
+                    if (toOut) {
+                        monitor[s] += l;
+                        monitor[s + 1] += r;
+                        outSpace.send(s, l, r, rv, ec);
+                    }
+                    if (toRec) {
+                        record[s] += l;
+                        record[s + 1] += r;
+                        recSpace.send(s, l, r, rv, ec);
+                    }
                     peak = Math.max(peak, Math.max(Math.abs(l), Math.abs(r)));
                 }
                 c.peak = Math.max(c.peak, peak / 32767f);
             }
+
+            outSpace.mixInto(monitor, reverbSize, echoMs);
+            recSpace.mixInto(record, reverbSize, echoMs);
 
             float mg = masterGain;
             float pl = 0, pr = 0;
@@ -1334,6 +1403,88 @@ public class MainActivity extends Activity {
 
     static short limit(float v) {
         return (short) Math.max(-32768f, Math.min(32767f, v));
+    }
+
+    // ---------------- Reverb dan echo ----------------
+
+    static class Comb {
+        final float[] line;
+        int at;
+        float low;
+
+        Comb(int size) {
+            line = new float[size];
+        }
+
+        float comb(float in, float feedback) {
+            float out = line[at];
+            low = quiet(out * 0.75f + low * 0.25f);        // peredam nada tinggi
+            line[at] = in + low * feedback;
+            if (++at == line.length) at = 0;
+            return out;
+        }
+
+        float allpass(float in) {
+            float old = line[at];
+            line[at] = quiet(in + old * 0.5f);
+            if (++at == line.length) at = 0;
+            return old - in;
+        }
+    }
+
+    // buang angka sangat kecil supaya prosesor tidak terbebani
+    static float quiet(float v) {
+        return Math.abs(v) < 1e-4f ? 0f : v;
+    }
+
+    static class Space {
+        final float[] reverbIn = new float[FRAMES * 2];
+        final float[] echoIn = new float[FRAMES * 2];
+        final Comb[][] combs = new Comb[2][4];
+        final Comb[][] passes = new Comb[2][2];
+        final float[] delay = new float[RATE * 2];         // 1 detik stereo
+        int write;
+
+        Space() {
+            int[] c = {1214, 1293, 1390, 1476};
+            int[] a = {605, 480};
+            for (int side = 0; side < 2; side++) {
+                for (int i = 0; i < 4; i++) combs[side][i] = new Comb(c[i] + side * 25);
+                for (int i = 0; i < 2; i++) passes[side][i] = new Comb(a[i] + side * 25);
+            }
+        }
+
+        void clearInput() {
+            java.util.Arrays.fill(reverbIn, 0f);
+            java.util.Arrays.fill(echoIn, 0f);
+        }
+
+        void send(int s, float l, float r, float reverb, float echo) {
+            reverbIn[s] += l * reverb;
+            reverbIn[s + 1] += r * reverb;
+            echoIn[s] += l * echo;
+            echoIn[s + 1] += r * echo;
+        }
+
+        void mixInto(float[] out, int size, int ms) {
+            float feedback = 0.70f + 0.20f * size / 100f;
+            int back = ms * RATE / 1000 * 2;
+            for (int s = 0; s < FRAMES * 2; s += 2) {
+                float in = (reverbIn[s] + reverbIn[s + 1]) * 0.1f;
+                for (int side = 0; side < 2; side++) {
+                    float wet = 0;
+                    for (Comb comb : combs[side]) wet += comb.comb(in, feedback);
+                    for (Comb pass : passes[side]) wet = pass.allpass(wet);
+                    out[s + side] += wet;
+
+                    int read = (write + side - back + delay.length) % delay.length;
+                    float repeat = delay[read];
+                    delay[write + side] = quiet(echoIn[s + side] + repeat * 0.4f);
+                    out[s + side] += repeat;
+                }
+                write = (write + 2) % delay.length;
+            }
+        }
     }
 
     // ---------------- Rekam WAV ----------------
@@ -1470,7 +1621,10 @@ public class MainActivity extends Activity {
             p.setStyle(Paint.Style.FILL);
             p.setColor(0xFF7C8696);
             p.setTextSize(h * 0.24f);
-            canvas.drawText("EQ", 6, h * 0.28f, p);
+            canvas.drawText("EQ+FX", 6, h * 0.28f, p);
+            String active = (c.reverb > 0 ? "RV " : "") + (c.echo > 0 ? "EC" : "");
+            p.setColor(0xFF00E5FF);
+            canvas.drawText(active, 6, h * 0.92f, p);
         }
     }
 
