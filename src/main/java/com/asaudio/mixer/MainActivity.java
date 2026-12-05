@@ -129,6 +129,18 @@ public class MainActivity extends Activity {
     volatile int reverbSize = 60;            // 0..100
     volatile int echoMs = 300;               // 80..800
 
+    static final int[] MASTER_FREQ = {60, 250, 1000, 4000, 10000};
+    final int[] masterDb = new int[5];
+    volatile Biquad[] masterEq;              // null = datar
+    volatile boolean duckOn, ducking;
+    volatile int duckThreshold = -30;        // dB, -50..-10
+    volatile int duckDepth = 15;             // dB, 6..30
+    volatile float micLevel;
+    static final int FFT_SIZE = 2048;
+    final float[] scope = new float[FFT_SIZE];
+    volatile int scopeAt;
+    Button duckButton;
+
     static class Voice {
         final short[] data;                  // stereo
         int pos;
@@ -278,6 +290,17 @@ public class MainActivity extends Activity {
         paint(live, true, 0xFFD500F9);
         live.setOnClickListener(v -> showLive());
         master.addView(live, row(30));
+
+        duckButton = button("DUCK");
+        duckButton.setOnClickListener(v -> {
+            duckOn = !duckOn;
+            paint(duckButton, duckOn, 0xFF00E676);
+            if (duckOn && mic == null) toast("Nyalakan MIC di CH1 supaya talkover bekerja");
+        });
+        Button spec = button("SPEK");
+        paint(spec, true, 0xFF00E5FF);
+        spec.setOnClickListener(v -> showMaster());
+        master.addView(pair(duckButton, spec), row(28));
 
         clipView = new TextView(this);
         clipView.setText("CLIP");
@@ -618,6 +641,7 @@ public class MainActivity extends Activity {
                     liveLabels[i].setText("CH" + (i + 1) + (c.playing ? "  \u25B6" : "  -"));
                 }
             }
+            paint(duckButton, duckOn, ducking ? 0xFFFFD600 : 0xFF00E676);
             masterFader.setLevels(peakL, peakR);
             peakL *= 0.7f;
             peakR *= 0.7f;
@@ -833,6 +857,9 @@ public class MainActivity extends Activity {
         }
         return new JSONObject().put("master", masterFader.position)
                 .put("reverbSize", reverbSize).put("echoMs", echoMs)
+                .put("duck", duckOn).put("duckTh", duckThreshold).put("duckDepth", duckDepth)
+                .put("meq", new JSONArray().put(masterDb[0]).put(masterDb[1])
+                        .put(masterDb[2]).put(masterDb[3]).put(masterDb[4]))
                 .put("ch", list).toString();
     }
 
@@ -840,6 +867,13 @@ public class MainActivity extends Activity {
         JSONObject all = new JSONObject(text);
         masterFader.setPosition((float) all.getDouble("master"));
         reverbSize = all.optInt("reverbSize", 60);
+        duckOn = all.optBoolean("duck", false);
+        duckThreshold = all.optInt("duckTh", -30);
+        duckDepth = all.optInt("duckDepth", 15);
+        paint(duckButton, duckOn, 0xFF00E676);
+        JSONArray meq = all.optJSONArray("meq");
+        for (int b = 0; b < 5; b++) masterDb[b] = meq == null ? 0 : meq.optInt(b);
+        updateMasterEq();
         echoMs = all.optInt("echoMs", 300);
         JSONArray list = all.getJSONArray("ch");
         for (int i = 0; i < CHANNELS && i < list.length(); i++) {
@@ -1268,6 +1302,10 @@ public class MainActivity extends Activity {
         out.play();
 
         float[] work = new float[FRAMES * 2];
+        float[][] outState = new float[5][4];
+        float[][] recState = new float[5][4];
+        float duckGain = 1f;
+        int duckHold = 0;
         Space outSpace = new Space();        // efek untuk keluaran speaker
         Space recSpace = new Space();        // efek untuk rekaman
         float[] monitor = new float[FRAMES * 2];
@@ -1283,9 +1321,29 @@ public class MainActivity extends Activity {
             boolean anySolo = false;
             for (Channel c : ch) anySolo |= c.solo;
 
+            float duckStart = duckGain;
+
             for (int i = 0; i < CHANNELS; i++) {
                 Channel c = ch[i];
                 short[] block = c.queue.poll();
+                if (i == 0) {
+                    // deteksi suara dari mic mentah, lalu tentukan pengecilan musik
+                    if (block != null) {
+                        int top = 0;
+                        for (short v : block) top = Math.max(top, Math.abs(v));
+                        micLevel = top / 32767f;
+                    } else if (mic == null) {
+                        micLevel = 0f;
+                        duckHold = 0;
+                    }
+                    boolean talk = duckOn && micLevel > Math.pow(10, duckThreshold / 20.0);
+                    if (talk) duckHold = 80;              // tahan 0,8 detik
+                    else if (duckHold > 0) duckHold--;
+                    boolean down = duckOn && duckHold > 0;
+                    ducking = down;
+                    float target = down ? (float) Math.pow(10, -duckDepth / 20.0) : 1f;
+                    duckGain = approach(duckGain, target);
+                }
                 if (c.fade < c.fadeTarget) {
                     c.fade = Math.min(c.fadeTarget, c.fade + FADE_STEP);
                 } else if (c.fade > c.fadeTarget) {
@@ -1306,7 +1364,12 @@ public class MainActivity extends Activity {
                 boolean toOut = i != 0 || micMonitor;
                 boolean toRec = i == 0 || recordMusic;
                 float fade = c.fade;
-                for (int s = 0; s < FRAMES * 2; s++) work[s] = block == null ? 0 : block[s] * fade;
+                boolean music = i > 0 && i < CHANNELS - 1;     // CH2-CH7
+                for (int s = 0; s < FRAMES * 2; s++) {
+                    float duck = music
+                            ? duckStart + (duckGain - duckStart) * s / (FRAMES * 2f) : 1f;
+                    work[s] = block == null ? 0 : block[s] * fade * duck;
+                }
                 if (fx) {
                     for (Voice v : voices) {
                         int n = Math.min(FRAMES * 2, v.data.length - v.pos);
@@ -1344,6 +1407,14 @@ public class MainActivity extends Activity {
             outSpace.mixInto(monitor, reverbSize, echoMs);
             recSpace.mixInto(record, reverbSize, echoMs);
 
+            Biquad[] meqNow = masterEq;
+            if (meqNow != null) {
+                for (int b = 0; b < meqNow.length; b++) {
+                    meqNow[b].process(monitor, outState[b]);
+                    meqNow[b].process(record, recState[b]);
+                }
+            }
+
             float mg = masterGain;
             float pl = 0, pr = 0;
             for (int s = 0; s < FRAMES * 2; s++) {
@@ -1358,6 +1429,13 @@ public class MainActivity extends Activity {
             }
             peakL = Math.max(peakL, pl);
             peakR = Math.max(peakR, pr);
+
+            int at = scopeAt;
+            for (int s = 0; s < FRAMES * 2; s += 2) {
+                scope[at] = (outPcm[s] + outPcm[s + 1]) / 65534f;
+                at = (at + 1) % FFT_SIZE;
+            }
+            scopeAt = at;
 
             out.write(outPcm, 0, outPcm.length);
             synchronized (recLock) {
@@ -1403,6 +1481,160 @@ public class MainActivity extends Activity {
 
     static short limit(float v) {
         return (short) Math.max(-32768f, Math.min(32767f, v));
+    }
+
+    // turun cepat saat mulai bicara, naik pelan setelah diam
+    static float approach(float gain, float target) {
+        if (gain > target) return Math.max(target, gain - 0.12f);
+        return Math.min(target, gain + 0.015f);
+    }
+
+    // ---------------- Master: spektrum, EQ, talkover ----------------
+
+    void updateMasterEq() {
+        boolean flat = true;
+        for (int db : masterDb) flat &= db == 0;
+        if (flat) {
+            masterEq = null;
+            return;
+        }
+        masterEq = new Biquad[]{
+                Biquad.lowShelf(MASTER_FREQ[0], masterDb[0]),
+                Biquad.peak(MASTER_FREQ[1], masterDb[1]),
+                Biquad.peak(MASTER_FREQ[2], masterDb[2]),
+                Biquad.peak(MASTER_FREQ[3], masterDb[3]),
+                Biquad.highShelf(MASTER_FREQ[4], masterDb[4])
+        };
+    }
+
+    void showMaster() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(4), dp(16), dp(4));
+        box.addView(new SpectrumView(this), row(130));
+
+        SeekBar[] bars = new SeekBar[5];
+        for (int n = 0; n < 5; n++) {
+            final int b = n;
+            int f = MASTER_FREQ[n];
+            String name = f < 1000 ? f + " Hz" : f / 1000 + " kHz";
+            bars[n] = slider(box, 24, masterDb[n] + 12, v -> {
+                masterDb[b] = v - 12;
+                updateMasterEq();
+                return "EQ MASTER " + name + "  :  " + signed(masterDb[b]);
+            });
+        }
+        slider(box, 40, duckThreshold + 50, v -> {
+            duckThreshold = v - 50;
+            return "TALKOVER ambang suara  :  " + duckThreshold + " dB";
+        });
+        slider(box, 24, duckDepth - 6, v -> {
+            duckDepth = v + 6;
+            return "TALKOVER musik dikecilkan  :  -" + duckDepth + " dB";
+        });
+
+        android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+        scroll.addView(box);
+        AlertDialog dialog = new AlertDialog.Builder(this,
+                android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle("MASTER")
+                .setView(scroll)
+                .setPositiveButton("OK", null)
+                .setNeutralButton("EQ DATAR", null)
+                .show();
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
+            for (SeekBar bar : bars) bar.setProgress(12);
+        });
+    }
+
+    class SpectrumView extends View {
+        static final int BANDS = 24;
+        final float[] shown = new float[BANDS];
+        final float[] re = new float[FFT_SIZE];
+        final float[] im = new float[FFT_SIZE];
+        final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        SpectrumView(Context context) {
+            super(context);
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            float w = getWidth(), h = getHeight();
+            p.setColor(0xFF07090C);
+            canvas.drawRoundRect(0, 0, w, h, 8, 8, p);
+
+            int start = scopeAt;
+            for (int i = 0; i < FFT_SIZE; i++) {
+                double window = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / FFT_SIZE);
+                re[i] = (float) (scope[(start + i) % FFT_SIZE] * window);
+                im[i] = 0f;
+            }
+            fft(re, im);
+            float[] level = bands(re, im, BANDS);
+            float step = w / BANDS;
+            for (int i = 0; i < BANDS; i++) {
+                float now = Math.max(0f, Math.min(1f, (level[i] + 70f) / 70f));
+                shown[i] = Math.max(now, shown[i] - 0.04f);
+                p.setColor(COLORS[i * COLORS.length / BANDS]);
+                canvas.drawRect(i * step + 2, h - shown[i] * (h * 0.8f),
+                        (i + 1) * step - 2, h, p);
+            }
+
+            double db = micLevel > 0.001f ? 20 * Math.log10(micLevel) : -60;
+            p.setTextSize(dp(11));
+            p.setColor(ducking ? 0xFFFFD600 : 0xFFCFD6DF);
+            String text = mic == null ? "MIC OFF"
+                    : String.format(Locale.US, "MIC %.0f dB%s", db,
+                    ducking ? "  - TALKOVER AKTIF" : "");
+            canvas.drawText(text, dp(6), dp(14), p);
+            postInvalidateDelayed(50);
+        }
+    }
+
+    static void fft(float[] re, float[] im) {
+        int n = re.length;
+        for (int i = 1, j = 0; i < n; i++) {
+            int bit = n >> 1;
+            for (; (j & bit) != 0; bit >>= 1) j ^= bit;
+            j ^= bit;
+            if (i < j) {
+                float t = re[i]; re[i] = re[j]; re[j] = t;
+                t = im[i]; im[i] = im[j]; im[j] = t;
+            }
+        }
+        for (int len = 2; len <= n; len <<= 1) {
+            double angle = -2 * Math.PI / len;
+            float wr = (float) Math.cos(angle), wi = (float) Math.sin(angle);
+            for (int i = 0; i < n; i += len) {
+                float cr = 1, ci = 0;
+                for (int k = 0; k < len / 2; k++) {
+                    int a = i + k, b = a + len / 2;
+                    float xr = re[b] * cr - im[b] * ci, xi = re[b] * ci + im[b] * cr;
+                    re[b] = re[a] - xr;
+                    im[b] = im[a] - xi;
+                    re[a] += xr;
+                    im[a] += xi;
+                    float next = cr * wr - ci * wi;
+                    ci = cr * wi + ci * wr;
+                    cr = next;
+                }
+            }
+        }
+    }
+
+    // puncak tiap pita (dB), jarak logaritmik 40 Hz - 16 kHz
+    static float[] bands(float[] re, float[] im, int count) {
+        float[] result = new float[count];
+        for (int i = 0; i < count; i++) {
+            double lo = 40 * Math.pow(400, (double) i / count);
+            double hi = 40 * Math.pow(400, (double) (i + 1) / count);
+            int a = (int) Math.round(lo * re.length / RATE);
+            int b = Math.max(a + 1, (int) Math.round(hi * re.length / RATE));
+            double top = 0;
+            for (int k = a; k < b; k++) top = Math.max(top, Math.hypot(re[k], im[k]));
+            result[i] = (float) (20 * Math.log10(top / (re.length / 4.0) + 1e-9));
+        }
+        return result;
     }
 
     // ---------------- Reverb dan echo ----------------
