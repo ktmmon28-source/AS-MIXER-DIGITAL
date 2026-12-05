@@ -10,8 +10,17 @@ android {
         applicationId 'com.asaudio.mixer'
         minSdk 29
         targetSdk 34
-        versionCode 3
-        versionName '0.3'
+        versionCode 6
+        versionName '0.6'
+    }
+
+    signingConfigs {
+        debug {
+            storeFile file('release.keystore')
+            storePassword 'android'
+            keyAlias 'asmixer'
+            keyPassword 'android'
+        }
     }
 
     compileOptions {
