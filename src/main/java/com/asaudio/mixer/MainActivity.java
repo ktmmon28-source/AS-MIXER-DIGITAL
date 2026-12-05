@@ -2,6 +2,7 @@ package com.asaudio.mixer;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
@@ -9,6 +10,9 @@ import android.content.pm.PackageManager;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.RectF;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
@@ -27,6 +31,7 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
+import android.widget.FrameLayout;
 import android.widget.Button;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
@@ -80,7 +85,17 @@ public class MainActivity extends Activity {
         Uri uri;
         Button playButton;
         Fader fader;
+        Button eqButton;
+        final int[] eqDb = new int[3];       // bass, mid, treble
+        volatile Biquad[] eq;                // null = datar
+        final float[][] eqState = new float[3][4];
     }
+
+    static final int[] COLORS = {
+            0xFFFF5252, 0xFFFFA726, 0xFFFFEE58, 0xFF66BB6A,
+            0xFF26C6DA, 0xFF42A5F5, 0xFFAB47BC, 0xFFEC407A
+    };
+    static final int MASTER_COLOR = 0xFFECEFF1;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -88,6 +103,7 @@ public class MainActivity extends Activity {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         for (int i = 0; i < CHANNELS; i++) ch[i] = new Channel();
         buildUi();
+        showSplash();
         mixThread = new Thread(this::mixLoop, "mixer");
         mixThread.start();
         ui.post(refresh);
@@ -113,19 +129,31 @@ public class MainActivity extends Activity {
     Button button(String text) {
         Button b = new Button(this);
         b.setText(text);
-        b.setTextSize(11);
+        b.setTextSize(10);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
         b.setTextColor(Color.WHITE);
         b.setPadding(0, 0, 0, 0);
         b.setMinWidth(0);
         b.setMinimumWidth(0);
         b.setMinHeight(0);
         b.setMinimumHeight(0);
+        b.setStateListAnimator(null);
         paint(b, false, Color.GRAY);
         return b;
     }
 
+    GradientDrawable box(int top, int bottom, int border, int radius) {
+        GradientDrawable d = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM, new int[]{top, bottom});
+        d.setCornerRadius(dp(radius));
+        d.setStroke(dp(1), border);
+        return d;
+    }
+
     void paint(Button b, boolean on, int color) {
-        b.setBackgroundColor(on ? color : Color.rgb(55, 60, 68));
+        b.setBackground(on
+                ? box(color, color, Color.WHITE, 5)
+                : box(0xFF3A414D, 0xFF272C35, 0xFF4A5260, 5));
     }
 
     LinearLayout.LayoutParams row(int height) {
@@ -134,22 +162,26 @@ public class MainActivity extends Activity {
         return p;
     }
 
-    LinearLayout strip(String title) {
+    LinearLayout strip(String title, int color) {
         LinearLayout s = new LinearLayout(this);
         s.setOrientation(LinearLayout.VERTICAL);
-        s.setBackgroundColor(Color.rgb(30, 33, 39));
+        s.setBackground(box(0xFF252A33, 0xFF15181D, 0xFF353C48, 8));
         s.setPadding(dp(4), dp(4), dp(4), dp(4));
         TextView t = new TextView(this);
         t.setText(title);
-        t.setTextColor(Color.CYAN);
+        t.setTextSize(11);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        t.setTextColor(Color.BLACK);
         t.setGravity(Gravity.CENTER);
-        s.addView(t);
+        t.setBackground(box(color, color, color, 4));
+        s.addView(t, row(18));
         return s;
     }
 
     void buildUi() {
         LinearLayout root = new LinearLayout(this);
-        root.setBackgroundColor(Color.rgb(15, 17, 20));
+        root.setBackgroundColor(0xFF0A0C0F);
+        root.setPadding(dp(3), dp(3), dp(3), dp(3));
 
         LinearLayout strips = new LinearLayout(this);
         for (int i = 0; i < CHANNELS; i++) {
@@ -162,10 +194,10 @@ public class MainActivity extends Activity {
         scroll.addView(strips);
         root.addView(scroll, new LinearLayout.LayoutParams(0, -1, 1));
 
-        LinearLayout master = strip("MASTER");
+        LinearLayout master = strip("MASTER", MASTER_COLOR);
         recButton = button("REC");
         recButton.setOnClickListener(v -> toggleRecording());
-        master.addView(recButton, row(34));
+        master.addView(recButton, row(30));
 
         Button musicRec = button("REK MUSIK");
         paint(musicRec, true, Color.rgb(0, 120, 90));
@@ -173,15 +205,15 @@ public class MainActivity extends Activity {
             recordMusic = !recordMusic;
             paint(musicRec, recordMusic, Color.rgb(0, 120, 90));
         });
-        master.addView(musicRec, row(30));
+        master.addView(musicRec, row(28));
 
         clipView = new TextView(this);
         clipView.setText("CLIP");
         clipView.setGravity(Gravity.CENTER);
         clipView.setTextColor(Color.DKGRAY);
-        master.addView(clipView, row(20));
+        master.addView(clipView, row(18));
 
-        masterFader = new Fader(this, true);
+        masterFader = new Fader(this, true, MASTER_COLOR);
         masterFader.listener = g -> masterGain = g;
         master.addView(masterFader, new LinearLayout.LayoutParams(-1, 0, 1));
         root.addView(master, new LinearLayout.LayoutParams(dp(96), -1));
@@ -192,18 +224,18 @@ public class MainActivity extends Activity {
     View channelStrip(int i) {
         Channel c = ch[i];
         String name = i == 0 ? "CH1 MIC" : i == 7 ? "CH8 FX" : "CH" + (i + 1);
-        LinearLayout s = strip(name);
+        LinearLayout s = strip(name, COLORS[i]);
 
         if (i == 0) {
             micButton = button("MIC OFF");
             micButton.setOnClickListener(v -> toggleMic());
-            s.addView(micButton, row(30));
+            s.addView(micButton, row(28));
             Button mon = button("MONITOR");
             mon.setOnClickListener(v -> {
                 micMonitor = !micMonitor;
                 paint(mon, micMonitor, Color.rgb(180, 110, 0));
             });
-            s.addView(mon, row(30));
+            s.addView(mon, row(28));
         } else {
             Button load = button("PILIH LAGU");
             load.setOnClickListener(v -> {
@@ -212,14 +244,25 @@ public class MainActivity extends Activity {
                 in.setType("audio/*");
                 startActivityForResult(in, i);
             });
-            s.addView(load, row(30));
+            s.addView(load, row(28));
             c.playButton = button("PLAY");
             c.playButton.setOnClickListener(v -> {
                 if (c.playing) stopPlayer(c);
                 else startPlayer(c);
             });
-            s.addView(c.playButton, row(30));
+            s.addView(c.playButton, row(28));
         }
+
+        c.eqButton = button("EQ");
+        c.eqButton.setOnClickListener(v -> showEq(i));
+        s.addView(c.eqButton, row(26));
+
+        TextView panText = new TextView(this);
+        panText.setText("PAN C");
+        panText.setTextSize(9);
+        panText.setTextColor(0xFF9AA4B2);
+        panText.setGravity(Gravity.CENTER);
+        s.addView(panText, new LinearLayout.LayoutParams(-1, -2));
 
         SeekBar pan = new SeekBar(this);
         pan.setMax(100);
@@ -227,11 +270,13 @@ public class MainActivity extends Activity {
         pan.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar b, int value, boolean user) {
                 c.pan = Math.abs(value - 50) < 4 ? 0f : (value - 50) / 50f;
+                int n = Math.round(c.pan * 100);
+                panText.setText(n == 0 ? "PAN C" : n < 0 ? "PAN L" + -n : "PAN R" + n);
             }
             @Override public void onStartTrackingTouch(SeekBar b) { }
             @Override public void onStopTrackingTouch(SeekBar b) { }
         });
-        s.addView(pan, row(26));
+        s.addView(pan, row(22));
 
         LinearLayout ms = new LinearLayout(this);
         Button mute = button("M");
@@ -246,12 +291,159 @@ public class MainActivity extends Activity {
         });
         ms.addView(mute, new LinearLayout.LayoutParams(0, -1, 1));
         ms.addView(solo, new LinearLayout.LayoutParams(0, -1, 1));
-        s.addView(ms, row(30));
+        s.addView(ms, row(28));
 
-        c.fader = new Fader(this, false);
+        c.fader = new Fader(this, false, COLORS[i]);
         c.fader.listener = g -> c.gain = g;
         s.addView(c.fader, new LinearLayout.LayoutParams(-1, 0, 1));
         return s;
+    }
+
+    // ---------------- EQ ----------------
+
+    void showEq(int index) {
+        Channel c = ch[index];
+        String[] names = {"BASS 100 Hz", "MID 1 kHz", "TREBLE 8 kHz"};
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(4), dp(20), dp(4));
+        SeekBar[] bars = new SeekBar[3];
+        for (int band = 0; band < 3; band++) {
+            final int b = band;
+            TextView label = new TextView(this);
+            label.setText(names[b] + "  :  " + signed(c.eqDb[b]));
+            SeekBar bar = new SeekBar(this);
+            bar.setMax(24);
+            bar.setProgress(c.eqDb[b] + 12);
+            bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                @Override public void onProgressChanged(SeekBar sb, int value, boolean user) {
+                    c.eqDb[b] = value - 12;
+                    label.setText(names[b] + "  :  " + signed(c.eqDb[b]));
+                    updateEq(c);
+                }
+                @Override public void onStartTrackingTouch(SeekBar sb) { }
+                @Override public void onStopTrackingTouch(SeekBar sb) { }
+            });
+            bars[b] = bar;
+            box.addView(label);
+            box.addView(bar, row(30));
+        }
+        android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+        scroll.addView(box);
+        AlertDialog dialog = new AlertDialog.Builder(this,
+                android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle("EQ CH" + (index + 1))
+                .setView(scroll)
+                .setPositiveButton("OK", null)
+                .setNeutralButton("RESET", null)
+                .show();
+        // RESET tidak menutup jendela
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
+            for (SeekBar bar : bars) bar.setProgress(12);
+        });
+    }
+
+    static String signed(int db) {
+        return (db > 0 ? "+" : "") + db + " dB";
+    }
+
+    void updateEq(Channel c) {
+        boolean flat = c.eqDb[0] == 0 && c.eqDb[1] == 0 && c.eqDb[2] == 0;
+        c.eq = flat ? null : new Biquad[]{
+                Biquad.lowShelf(100, c.eqDb[0]),
+                Biquad.peak(1000, c.eqDb[1]),
+                Biquad.highShelf(8000, c.eqDb[2])
+        };
+        paint(c.eqButton, !flat, 0xFF1565C0);
+    }
+
+    // filter biquad (rumus RBJ Audio EQ Cookbook)
+    static class Biquad {
+        final float b0, b1, b2, a1, a2;
+
+        Biquad(double b0, double b1, double b2, double a0, double a1, double a2) {
+            this.b0 = (float) (b0 / a0);
+            this.b1 = (float) (b1 / a0);
+            this.b2 = (float) (b2 / a0);
+            this.a1 = (float) (a1 / a0);
+            this.a2 = (float) (a2 / a0);
+        }
+
+        static Biquad peak(double freq, double db) {
+            double a = Math.pow(10, db / 40), w = 2 * Math.PI * freq / RATE;
+            double cos = Math.cos(w), alpha = Math.sin(w) / (2 * 0.8);
+            return new Biquad(1 + alpha * a, -2 * cos, 1 - alpha * a,
+                    1 + alpha / a, -2 * cos, 1 - alpha / a);
+        }
+
+        static Biquad lowShelf(double freq, double db) {
+            return shelf(freq, db, 1);
+        }
+
+        static Biquad highShelf(double freq, double db) {
+            return shelf(freq, db, -1);
+        }
+
+        static Biquad shelf(double freq, double db, int k) {  // k: 1 = low, -1 = high
+            double a = Math.pow(10, db / 40), w = 2 * Math.PI * freq / RATE;
+            double cos = Math.cos(w), alpha = Math.sin(w) / 2 * Math.sqrt(2);
+            double r = 2 * Math.sqrt(a) * alpha;
+            return new Biquad(
+                    a * ((a + 1) - k * (a - 1) * cos + r),
+                    k * 2 * a * ((a - 1) - k * (a + 1) * cos),
+                    a * ((a + 1) - k * (a - 1) * cos - r),
+                    (a + 1) + k * (a - 1) * cos + r,
+                    k * -2 * ((a - 1) + k * (a + 1) * cos),
+                    (a + 1) + k * (a - 1) * cos - r);
+        }
+
+        // data stereo selang-seling; z menyimpan riwayat kiri dan kanan
+        void process(float[] data, float[] z) {
+            for (int i = 0; i < data.length; i++) {
+                int o = (i & 1) * 2;
+                float x = data[i];
+                float y = b0 * x + z[o];
+                z[o] = b1 * x - a1 * y + z[o + 1];
+                z[o + 1] = b2 * x - a2 * y;
+                data[i] = y;
+            }
+        }
+    }
+
+    // ---------------- Splash ----------------
+
+    void showSplash() {
+        View splash = new View(this) {
+            final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            final long start = System.currentTimeMillis();
+
+            @Override protected void onDraw(Canvas canvas) {
+                float w = getWidth(), h = getHeight();
+                double t = (System.currentTimeMillis() - start) / 1000.0;
+                canvas.drawColor(0xFF0A0C0F);
+                float step = w * 0.04f;
+                for (int i = 0; i < 8; i++) {
+                    float level = (float) (0.55 + 0.45 * Math.sin(t * 7 + i * 0.9));
+                    float x = w / 2 + (i - 4) * step;
+                    p.setColor(COLORS[i]);
+                    canvas.drawRect(x + step * 0.15f, h * (0.55f - 0.32f * level),
+                            x + step * 0.85f, h * 0.55f, p);
+                }
+                p.setColor(Color.WHITE);
+                p.setTextAlign(Paint.Align.CENTER);
+                p.setTypeface(Typeface.DEFAULT_BOLD);
+                p.setTextSize(h * 0.13f);
+                canvas.drawText("AS MIXER", w / 2, h * 0.74f, p);
+                p.setColor(0xFF9AA4B2);
+                p.setTextSize(h * 0.05f);
+                canvas.drawText("DIGITAL 8 CHANNEL", w / 2, h * 0.83f, p);
+                postInvalidateDelayed(16);
+            }
+        };
+        splash.setClickable(true);
+        addContentView(splash, new FrameLayout.LayoutParams(-1, -1));
+        ui.postDelayed(() -> ((android.view.ViewGroup) splash.getParent()).removeView(splash),
+                1800);
     }
 
     final Runnable refresh = new Runnable() {
@@ -513,6 +705,7 @@ public class MainActivity extends Activity {
                 .build();
         out.play();
 
+        float[] work = new float[FRAMES * 2];
         float[] monitor = new float[FRAMES * 2];
         float[] record = new float[FRAMES * 2];
         short[] outPcm = new short[FRAMES * 2];
@@ -539,10 +732,15 @@ public class MainActivity extends Activity {
                 float gr = g * (pan < 0 ? 1 + pan : 1);
                 boolean toOut = i != 0 || micMonitor;
                 boolean toRec = i == 0 || recordMusic;
+                for (int s = 0; s < FRAMES * 2; s++) work[s] = block[s];
+                Biquad[] eq = c.eq;
+                if (eq != null) {
+                    for (int b = 0; b < eq.length; b++) eq[b].process(work, c.eqState[b]);
+                }
                 float peak = 0;
                 for (int s = 0; s < FRAMES * 2; s += 2) {
-                    float l = block[s] * gl;
-                    float r = block[s + 1] * gr;
+                    float l = work[s] * gl;
+                    float r = work[s + 1] * gr;
                     if (toOut) { monitor[s] += l; monitor[s + 1] += r; }
                     if (toRec) { record[s] += l; record[s + 1] += r; }
                     peak = Math.max(peak, Math.max(Math.abs(l), Math.abs(r)));
@@ -678,13 +876,16 @@ public class MainActivity extends Activity {
     static class Fader extends View {
         GainListener listener;
         final boolean stereo;
+        final int color;
         float position = 0.75f;              // 0.75 = 0 dB
         float left, right;
         final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        final RectF cap = new RectF();
 
-        Fader(Context context, boolean stereo) {
+        Fader(Context context, boolean stereo, int color) {
             super(context);
             this.stereo = stereo;
+            this.color = color;
         }
 
         void setLevels(float l, float r) {
@@ -693,35 +894,59 @@ public class MainActivity extends Activity {
             invalidate();
         }
 
-        @Override protected void onDraw(Canvas canvas) {
-            float w = getWidth(), h = getHeight();
-            float knob = h * 0.07f;
-            float x = w * 0.35f;
-            p.setColor(Color.BLACK);
-            canvas.drawRect(x - 4, knob, x + 4, h - knob, p);
-            meter(canvas, w * 0.68f, w * 0.80f, left, h);
-            if (stereo) meter(canvas, w * 0.83f, w * 0.95f, right, h);
-            float y = knob + (1 - position) * (h - 2 * knob);
-            p.setColor(Color.LTGRAY);
-            canvas.drawRect(x - w * 0.25f, y - knob, x + w * 0.25f, y + knob, p);
-            p.setColor(Color.RED);
-            canvas.drawRect(x - w * 0.25f, y - 2, x + w * 0.25f, y + 2, p);
+        // tinggi area fader, sisanya untuk angka dB
+        float track() {
+            return getHeight() * 0.88f;
         }
 
+        @Override protected void onDraw(Canvas canvas) {
+            float w = getWidth(), h = track();
+            float knob = h * 0.08f;
+            float x = w * 0.36f;
+            p.setColor(0xFF000000);
+            canvas.drawRoundRect(x - 5, knob, x + 5, h - knob, 5, 5, p);
+            p.setColor(0xFF5C6675);
+            for (int i = 0; i <= 8; i++) {
+                float ty = knob + i / 8f * (h - 2 * knob);
+                float len = i == 2 ? w * 0.22f : w * 0.12f;   // garis panjang = 0 dB
+                canvas.drawRect(x - len - 8, ty - 1, x - 8, ty + 1, p);
+            }
+            meter(canvas, w * 0.68f, w * 0.80f, left, h);
+            if (stereo) meter(canvas, w * 0.83f, w * 0.95f, right, h);
+
+            float y = knob + (1 - position) * (h - 2 * knob);
+            cap.set(x - w * 0.25f, y - knob, x + w * 0.25f, y + knob);
+            p.setColor(0xFFCFD6DF);
+            canvas.drawRoundRect(cap, 8, 8, p);
+            p.setColor(color == MASTER_COLOR ? 0xFFE53935 : color);
+            canvas.drawRect(cap.left, y - knob * 0.2f, cap.right, y + knob * 0.2f, p);
+
+            float scaled = position / 0.75f;
+            String db = position <= 0f ? "OFF"
+                    : String.format(Locale.US, "%+.1f dB", 40 * Math.log10(scaled));
+            p.setColor(0xFFE0E6EE);
+            p.setTextAlign(Paint.Align.CENTER);
+            p.setTextSize(Math.min(getHeight() * 0.08f, w * 0.17f));
+            canvas.drawText(db, w / 2, getHeight() - 4, p);
+        }
+
+        // meter model LED, 20 kotak, -60 sampai 0 dB
         void meter(Canvas canvas, float a, float b, float level, float h) {
-            p.setColor(Color.rgb(45, 48, 54));
-            canvas.drawRect(a, 0, b, h, p);
             float db = level > 0.001f ? (float) (20 * Math.log10(level)) : -60f;
-            float amount = Math.max(0f, (db + 60f) / 60f);
-            p.setColor(db > -3 ? Color.RED : db > -12 ? Color.YELLOW : Color.GREEN);
-            canvas.drawRect(a, h * (1 - amount), b, h, p);
+            int lit = Math.round(Math.max(0f, (db + 60f) / 60f) * 20);
+            float cell = h / 20;
+            for (int i = 0; i < 20; i++) {
+                int on = i >= 19 ? 0xFFFF1744 : i >= 16 ? 0xFFFFD600 : 0xFF00E676;
+                p.setColor(i < lit ? on : 0xFF262B33);
+                canvas.drawRect(a, h - (i + 1) * cell + 2, b, h - i * cell, p);
+            }
         }
 
         @Override public boolean onTouchEvent(MotionEvent e) {
             if (e.getAction() == MotionEvent.ACTION_DOWN)
                 getParent().requestDisallowInterceptTouchEvent(true);
-            float knob = getHeight() * 0.07f;
-            position = 1 - (e.getY() - knob) / (getHeight() - 2 * knob);
+            float knob = track() * 0.08f;
+            position = 1 - (e.getY() - knob) / (track() - 2 * knob);
             position = Math.max(0f, Math.min(1f, position));
             float scaled = position / 0.75f;
             if (listener != null) listener.onGain(scaled * scaled);
