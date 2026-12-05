@@ -465,24 +465,25 @@ public class MainActivity extends Activity {
 
             @Override protected void onDraw(Canvas canvas) {
                 float w = getWidth(), h = getHeight();
+                float u = Math.min(w, h);             // ukuran ikut sisi terpendek
                 double t = (System.currentTimeMillis() - start) / 1000.0;
                 canvas.drawColor(0xFF0A0C0F);
-                float step = w * 0.04f;
+                float step = u * 0.04f;
                 for (int i = 0; i < 8; i++) {
                     float level = (float) (0.55 + 0.45 * Math.sin(t * 7 + i * 0.9));
                     float x = w / 2 + (i - 4) * step;
                     p.setColor(COLORS[i]);
-                    canvas.drawRect(x + step * 0.15f, h * (0.55f - 0.32f * level),
-                            x + step * 0.85f, h * 0.55f, p);
+                    canvas.drawRect(x + step * 0.15f, h / 2 - u * 0.18f * level,
+                            x + step * 0.85f, h / 2, p);
                 }
                 p.setColor(Color.WHITE);
                 p.setTextAlign(Paint.Align.CENTER);
                 p.setTypeface(Typeface.DEFAULT_BOLD);
-                p.setTextSize(h * 0.13f);
-                canvas.drawText("AS MIXER", w / 2, h * 0.74f, p);
+                p.setTextSize(u * 0.08f);
+                canvas.drawText("AS MIXER", w / 2, h / 2 + u * 0.12f, p);
                 p.setColor(0xFF9AA4B2);
-                p.setTextSize(h * 0.05f);
-                canvas.drawText("DIGITAL 8 CHANNEL", w / 2, h * 0.83f, p);
+                p.setTextSize(u * 0.035f);
+                canvas.drawText("DIGITAL 8 CHANNEL", w / 2, h / 2 + u * 0.19f, p);
                 postInvalidateDelayed(16);
             }
         };
