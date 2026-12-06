@@ -124,6 +124,8 @@ public class MainActivity extends Activity {
         float compEnv, limEnv;               // hanya dipakai thread mixer
         volatile boolean loop, fadedOut;
         volatile String ytPage, ytTitle;     // lagu YouTube (alamat halaman)
+        volatile String ytUrl, ytUrlPage;    // alamat audio hasil ekstraksi (hanya di memori)
+        volatile long ytUrlAt;
         volatile int reverb, echo;           // kiriman efek 0..100
         Button muteButton, soloButton, compButton, limButton, loadButton;
         SeekBar panBar;
@@ -820,6 +822,7 @@ public class MainActivity extends Activity {
                 }
                 if (alive && filled > 0) send();
             } catch (Exception e) {
+                if (c != null) c.ytUrl = null;     // alamat mungkin kedaluwarsa, ambil ulang
                 ui.post(() -> toast("Gagal memutar: " + e.getMessage()));
             } finally {
                 if (codec != null) codec.release();
@@ -956,14 +959,28 @@ public class MainActivity extends Activity {
         return best.getContent();
     }
 
+    // alamat audio berlaku sekitar 6 jam, dipakai ulang maksimal 3 jam
+    String cachedYtUrl(Channel c, String page) throws Exception {
+        String url = c.ytUrl;
+        if (url != null && page.equals(c.ytUrlPage)
+                && System.currentTimeMillis() - c.ytUrlAt < 3 * 3600 * 1000L) {
+            return url;
+        }
+        initYt();
+        url = ytStreamUrl(page);
+        c.ytUrl = url;
+        c.ytUrlPage = page;
+        c.ytUrlAt = System.currentTimeMillis();
+        return url;
+    }
+
     void startYt(Channel c) {
         stopPlayer(c);
         c.playing = true;                    // tombol jadi STOP selama memuat
         final String page = c.ytPage;
         new Thread(() -> {
             try {
-                initYt();
-                String url = ytStreamUrl(page);
+                String url = cachedYtUrl(c, page);
                 ui.post(() -> {
                     if (!c.playing || c.player != null || !page.equals(c.ytPage)) return;
                     c.uri = Uri.parse(url);
@@ -985,8 +1002,15 @@ public class MainActivity extends Activity {
         c.ytPage = page;
         c.ytTitle = title;
         c.loadButton.setText(title);
+        c.ytUrl = null;
         save();
         toast("Siap: " + title + ". Tekan PLAY.");
+        // ambil alamat audio sekarang supaya PLAY pertama juga cepat
+        new Thread(() -> {
+            try {
+                cachedYtUrl(c, page);
+            } catch (Exception ignored) { }
+        }, "yt-prefetch").start();
     }
 
     static String clock(long seconds) {
