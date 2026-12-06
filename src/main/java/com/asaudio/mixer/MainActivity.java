@@ -339,8 +339,12 @@ public class MainActivity extends Activity {
 
         masterFader = new Fader(this, true, MASTER_COLOR);
         masterFader.listener = g -> masterGain = g;
-        master.addView(masterFader, new LinearLayout.LayoutParams(-1, 0, 1));
-        root.addView(master, new LinearLayout.LayoutParams(dp(96), -1));
+        // kolom master bisa digeser ke atas-bawah supaya tombol bawah tidak terpotong
+        master.addView(masterFader, new LinearLayout.LayoutParams(-1, dp(230)));
+        android.widget.ScrollView masterScroll = new android.widget.ScrollView(this);
+        masterScroll.setVerticalScrollBarEnabled(false);
+        masterScroll.addView(master, new FrameLayout.LayoutParams(-1, -2));
+        root.addView(masterScroll, new LinearLayout.LayoutParams(dp(96), -1));
 
         setContentView(root);
     }
