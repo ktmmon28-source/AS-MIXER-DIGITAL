@@ -49,7 +49,30 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import org.schabi.newpipe.extractor.InfoItem;
+import org.schabi.newpipe.extractor.NewPipe;
+import org.schabi.newpipe.extractor.ServiceList;
+import org.schabi.newpipe.extractor.StreamingService;
+import org.schabi.newpipe.extractor.downloader.Downloader;
+import org.schabi.newpipe.extractor.downloader.Request;
+import org.schabi.newpipe.extractor.downloader.Response;
+import org.schabi.newpipe.extractor.exceptions.ReCaptchaException;
+import org.schabi.newpipe.extractor.search.SearchInfo;
+import org.schabi.newpipe.extractor.stream.AudioStream;
+import org.schabi.newpipe.extractor.stream.DeliveryMethod;
+import org.schabi.newpipe.extractor.stream.StreamInfo;
+import org.schabi.newpipe.extractor.stream.StreamInfoItem;
+
 import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.zip.GZIPInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -100,6 +123,7 @@ public class MainActivity extends Activity {
         volatile boolean comp, lim;
         float compEnv, limEnv;               // hanya dipakai thread mixer
         volatile boolean loop, fadedOut;
+        volatile String ytPage, ytTitle;     // lagu YouTube (alamat halaman)
         volatile int reverb, echo;           // kiriman efek 0..100
         Button muteButton, soloButton, compButton, limButton, loadButton;
         SeekBar panBar;
@@ -140,6 +164,9 @@ public class MainActivity extends Activity {
     final float[] scope = new float[FFT_SIZE];
     volatile int scopeAt;
     Button duckButton;
+    volatile boolean ytReady;
+    static final String UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0";
 
     static class Voice {
         final short[] data;                  // stereo
@@ -365,6 +392,12 @@ public class MainActivity extends Activity {
                 else startPlayer(c);
             });
             s.addView(pair(load, c.playButton), row(28));
+            if (i == 6) {
+                Button yt = button("YT MUSIC");
+                paint(yt, true, 0xFFFF1744);
+                yt.setOnClickListener(v -> showYt(i));
+                s.addView(yt, row(26));
+            }
         }
 
         TextView panText = new TextView(this);
@@ -668,6 +701,8 @@ public class MainActivity extends Activity {
         if (request < 1 || request >= CHANNELS) return;
         stopPlayer(ch[request]);
         ch[request].uri = data.getData();
+        ch[request].ytPage = null;
+        ch[request].ytTitle = null;
         keepAccess(data.getData());
         showSongName(ch[request]);
         save();
@@ -677,6 +712,10 @@ public class MainActivity extends Activity {
     // ---------------- Pemutar ----------------
 
     void startPlayer(Channel c) {
+        if (c.ytPage != null) {
+            startYt(c);
+            return;
+        }
         if (c.uri == null) {
             toast("Pilih lagu dulu");
             return;
@@ -719,7 +758,13 @@ public class MainActivity extends Activity {
             MediaExtractor ex = new MediaExtractor();
             MediaCodec codec = null;
             try {
-                ex.setDataSource(MainActivity.this, uri, null);
+                String scheme = uri.getScheme();
+                if ("http".equals(scheme) || "https".equals(scheme)) {
+                    ex.setDataSource(uri.toString(),
+                            java.util.Collections.singletonMap("User-Agent", UA));
+                } else {
+                    ex.setDataSource(MainActivity.this, uri, null);
+                }
                 MediaFormat format = null;
                 for (int i = 0; i < ex.getTrackCount(); i++) {
                     MediaFormat f = ex.getTrackFormat(i);
@@ -812,6 +857,214 @@ public class MainActivity extends Activity {
             block = new short[FRAMES * 2];
             filled = 0;
         }
+    }
+
+    // ---------------- YouTube (tidak resmi, lewat NewPipeExtractor) ----------------
+
+    static class YtSong {
+        String title, page, uploader;
+        long seconds;
+    }
+
+    static class YtDownloader extends Downloader {
+        @Override
+        public Response execute(Request request) throws IOException, ReCaptchaException {
+            HttpURLConnection con = (HttpURLConnection) new URL(request.url()).openConnection();
+            con.setConnectTimeout(15000);
+            con.setReadTimeout(25000);
+            con.setRequestMethod(request.httpMethod());
+            con.setRequestProperty("User-Agent", UA);
+            for (Map.Entry<String, List<String>> h : request.headers().entrySet()) {
+                boolean first = true;
+                for (String value : h.getValue()) {
+                    if (first) con.setRequestProperty(h.getKey(), value);
+                    else con.addRequestProperty(h.getKey(), value);
+                    first = false;
+                }
+            }
+            byte[] body = request.dataToSend();
+            if (body != null) {
+                con.setDoOutput(true);
+                try (OutputStream out = con.getOutputStream()) {
+                    out.write(body);
+                }
+            }
+            int code = con.getResponseCode();
+            if (code == 429) {
+                con.disconnect();
+                throw new ReCaptchaException("reCaptcha", request.url());
+            }
+            InputStream in = code >= 400 ? con.getErrorStream() : con.getInputStream();
+            String text = "";
+            if (in != null) {
+                if ("gzip".equalsIgnoreCase(con.getContentEncoding())) {
+                    in = new GZIPInputStream(in);
+                }
+                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                byte[] buffer = new byte[16384];
+                for (int n; (n = in.read(buffer)) > 0; ) bytes.write(buffer, 0, n);
+                in.close();
+                text = new String(bytes.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+            }
+            Map<String, List<String>> headers = new HashMap<>();
+            for (Map.Entry<String, List<String>> h : con.getHeaderFields().entrySet()) {
+                if (h.getKey() != null) headers.put(h.getKey(), h.getValue());
+            }
+            return new Response(code, con.getResponseMessage(), headers, text,
+                    con.getURL().toString());
+        }
+    }
+
+    synchronized void initYt() {
+        if (ytReady) return;
+        NewPipe.init(new YtDownloader());
+        ytReady = true;
+    }
+
+    List<YtSong> ytSearch(String query) throws Exception {
+        StreamingService yt = ServiceList.YouTube;
+        SearchInfo info = SearchInfo.getInfo(yt, yt.getSearchQHFactory().fromQuery(query));
+        List<YtSong> list = new ArrayList<>();
+        for (InfoItem item : info.getRelatedItems()) {
+            if (!(item instanceof StreamInfoItem)) continue;
+            StreamInfoItem it = (StreamInfoItem) item;
+            YtSong song = new YtSong();
+            song.title = it.getName();
+            song.page = it.getUrl();
+            song.uploader = it.getUploaderName();
+            song.seconds = it.getDuration();
+            list.add(song);
+        }
+        return list;
+    }
+
+    // alamat audio langsung; kedaluwarsa sekitar 6 jam, jadi diambil ulang tiap PLAY
+    String ytStreamUrl(String page) throws Exception {
+        StreamInfo info = StreamInfo.getInfo(ServiceList.YouTube, page);
+        AudioStream best = null;
+        boolean bestM4a = false;
+        for (AudioStream a : info.getAudioStreams()) {
+            if (a.getDeliveryMethod() != DeliveryMethod.PROGRESSIVE_HTTP || !a.isUrl()) continue;
+            boolean m4a = a.getFormat() == org.schabi.newpipe.extractor.MediaFormat.M4A;
+            if (best == null || (m4a && !bestM4a)
+                    || (m4a == bestM4a && a.getAverageBitrate() > best.getAverageBitrate())) {
+                best = a;
+                bestM4a = m4a;
+            }
+        }
+        if (best == null) throw new IOException("tidak ada aliran audio");
+        return best.getContent();
+    }
+
+    void startYt(Channel c) {
+        stopPlayer(c);
+        c.playing = true;                    // tombol jadi STOP selama memuat
+        final String page = c.ytPage;
+        new Thread(() -> {
+            try {
+                initYt();
+                String url = ytStreamUrl(page);
+                ui.post(() -> {
+                    if (!c.playing || c.player != null || !page.equals(c.ytPage)) return;
+                    c.uri = Uri.parse(url);
+                    c.player = new Player(c, c.uri);
+                    c.player.start();
+                });
+            } catch (Exception e) {
+                ui.post(() -> {
+                    if (page.equals(c.ytPage)) c.playing = false;
+                    toast("Gagal memuat YouTube: " + e.getMessage());
+                });
+            }
+        }, "yt-resolve").start();
+    }
+
+    void chooseYt(Channel c, String page, String title) {
+        stopPlayer(c);
+        c.uri = null;
+        c.ytPage = page;
+        c.ytTitle = title;
+        c.loadButton.setText(title);
+        save();
+        toast("Siap: " + title + ". Tekan PLAY.");
+    }
+
+    static String clock(long seconds) {
+        return String.format(Locale.US, "%d:%02d", seconds / 60, seconds % 60);
+    }
+
+    void showYt(int index) {
+        Channel c = ch[index];
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(8), dp(16), dp(8));
+
+        android.widget.EditText input = new android.widget.EditText(this);
+        input.setHint("Judul lagu atau tempel link");
+        input.setSingleLine(true);
+        input.setTextColor(Color.WHITE);
+        input.setHintTextColor(0xFF7C8696);
+        box.addView(input);
+
+        Button go = button("CARI / PAKAI LINK");
+        paint(go, true, 0xFFFF1744);
+        box.addView(go, row(40));
+        TextView status = new TextView(this);
+        status.setTextColor(0xFF9AA4B2);
+        box.addView(status);
+        LinearLayout results = new LinearLayout(this);
+        results.setOrientation(LinearLayout.VERTICAL);
+        box.addView(results);
+
+        android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+        scroll.addView(box);
+        AlertDialog dialog = new AlertDialog.Builder(this,
+                android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle("YOUTUBE MUSIC CH" + (index + 1))
+                .setView(scroll)
+                .setNegativeButton("TUTUP", null)
+                .create();
+
+        go.setOnClickListener(v -> {
+            String text = input.getText().toString().trim();
+            if (text.isEmpty()) return;
+            boolean link = text.startsWith("http://") || text.startsWith("https://");
+            status.setText("Memuat...");
+            results.removeAllViews();
+            new Thread(() -> {
+                try {
+                    initYt();
+                    if (link) {
+                        StreamInfo info = StreamInfo.getInfo(ServiceList.YouTube, text);
+                        String title = info.getName();
+                        ui.post(() -> {
+                            chooseYt(c, text, title);
+                            dialog.dismiss();
+                        });
+                    } else {
+                        List<YtSong> list = ytSearch(text);
+                        ui.post(() -> {
+                            status.setText(list.isEmpty() ? "Tidak ada hasil"
+                                    : "Ketuk lagu untuk dimuat ke CH" + (index + 1));
+                            for (YtSong song : list) {
+                                Button b = button(song.title + "\n" + song.uploader + "  \u00B7  "
+                                        + clock(song.seconds));
+                                b.setSingleLine(false);
+                                b.setTextSize(11);
+                                b.setOnClickListener(x -> {
+                                    chooseYt(c, song.page, song.title);
+                                    dialog.dismiss();
+                                });
+                                results.addView(b, row(56));
+                            }
+                        });
+                    }
+                } catch (Exception e) {
+                    ui.post(() -> status.setText("Gagal: " + e.getMessage()));
+                }
+            }, "yt-search").start();
+        });
+        dialog.show();
     }
 
     // ---------------- Simpan setelan dan scene ----------------
@@ -908,7 +1161,10 @@ public class MainActivity extends Activity {
         }
         e.putBoolean("recordMusic", recordMusic);
         for (int i = 1; i < CHANNELS; i++) {
-            e.putString("song" + i, ch[i].uri == null ? null : ch[i].uri.toString());
+            boolean yt = ch[i].ytPage != null;
+            e.putString("song" + i, ch[i].uri == null || yt ? null : ch[i].uri.toString());
+            e.putString("yt" + i, ch[i].ytPage);
+            e.putString("ytTitle" + i, ch[i].ytTitle);
         }
         for (int n = FX_NAMES.length; n < 8; n++) {
             if (padUri[n] != null) e.putString("pad" + n, padUri[n].toString());
@@ -927,6 +1183,13 @@ public class MainActivity extends Activity {
         recordMusic = prefs.getBoolean("recordMusic", true);
         paint(musicRecButton, recordMusic, Color.rgb(0, 120, 90));
         for (int i = 1; i < CHANNELS; i++) {
+            String page = prefs.getString("yt" + i, null);
+            if (page != null) {
+                ch[i].ytPage = page;
+                ch[i].ytTitle = prefs.getString("ytTitle" + i, "YouTube");
+                ch[i].loadButton.setText(ch[i].ytTitle);
+                continue;
+            }
             String song = prefs.getString("song" + i, null);
             if (song == null) continue;
             Uri uri = Uri.parse(song);
@@ -1051,7 +1314,7 @@ public class MainActivity extends Activity {
 
     void fadeIn(Channel c) {
         if (!c.playing) {
-            if (c.uri == null) {
+            if (c.uri == null && c.ytPage == null) {
                 toast("Pilih lagu dulu");
                 return;
             }
